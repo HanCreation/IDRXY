@@ -6,8 +6,8 @@ const ts = require('typescript');
 
 function load(overrides = {}) {
   const code = fs.readFileSync('supabase/functions/fetch/index.ts', 'utf8')
-    .replace(/^import .*createClient.*;\n/, '') + '\n globalThis.api = { parsePheiCurve, parseTreasuryCurves, validateBondDate, fetchTextWithTimeout, saveBondYieldsIfNeeded };';
-  const context = { Response, Request, AbortController, URL, setTimeout, clearTimeout,
+    .replace(/^import .*createClient.*;\r?\n/, '') + '\n globalThis.api = { parsePheiCurve, parseTreasuryCurves, parseCnbcCountryQuotes, parseTradingViewCountryQuotes, fetchBondCurvesWithFallback, validateBondDate, fetchTextWithTimeout, saveBondYieldsIfNeeded };';
+  const context = { Response, Request, AbortController, URL, setTimeout, clearTimeout, exports: {},
     Deno: { serve: handler => { context.handler = handler; }, env: { get: name => ({ CRON_SECRET: 'test-secret', SUPABASE_URL: 'https://example.test', SUPABASE_SERVICE_ROLE_KEY: 'test-service' })[name] } },
     fetch: async () => { throw new Error('unexpected network request'); }, ...overrides };
   vm.createContext(context);
@@ -75,11 +75,88 @@ function mockDatabase(failCountry) {
 test('only successful database writes appear in rows_saved', async () => {
   const { db } = mockDatabase('ID');
   const ctx = load();
-  vm.runInContext('fetchOfficialBondYields = async code => ({ country_code: code, country_name: code, observation_date: "2026-11-05", source: "TEST", yields: {"1Y":4,"3Y":4,"5Y":4,"10Y":4}, raw: {} });', ctx);
+  vm.runInContext(`fetchBondCurvesWithFallback = async () => ({
+    resolved: new Map([
+      ["US", { country_code: "US", country_name: "United States", observation_date: "2026-11-05", source: "CNBC_REALTIME", yields: {"1Y":4,"3Y":4,"5Y":4,"10Y":4}, raw: {} }],
+      ["ID", { country_code: "ID", country_name: "Indonesia", observation_date: "2026-11-05", source: "CNBC_REALTIME", yields: {"1Y":7,"3Y":7,"5Y":7,"10Y":7}, raw: {} }],
+    ]),
+    fallbackNotes: { US: [], ID: [] },
+    fatalErrors: [],
+  });`, ctx);
   const result = await ctx.api.saveBondYieldsIfNeeded(db, { force: true });
   assert.equal(result.status, 'partial_success');
   assert.deepEqual(Array.from(result.rows_saved), ['US']);
   assert.match(result.errors[0], /ID upsert failed/);
+});
+
+test('CNBC realtime parser extracts yields, UTC observation date, observed_at, and previous close', () => {
+  const now = new Date('2026-12-07T08:05:00Z');
+  const payload = {
+    FormattedQuoteResult: {
+      FormattedQuote: [
+        { symbol: 'US1Y', code: 0, last: '4.684%', previous_day_closing: '4.671%', last_time: '2026-12-07T02:51:42.000-0500', exchange: 'Tradeweb' },
+        { symbol: 'US3Y', code: 0, last: '4.824%', previous_day_closing: '4.826%', last_time: '2026-12-07T03:03:20.000-0500', exchange: 'Tradeweb' },
+        { symbol: 'US5Y', code: 0, last: '4.857%', previous_day_closing: '4.859%', last_time: '2026-12-07T03:03:02.000-0500', exchange: 'Tradeweb' },
+        { symbol: 'US10Y', code: 0, last: '5.024%', previous_day_closing: '5.022%', last_time: '2026-12-07T03:02:02.000-0500', exchange: 'Tradeweb' },
+        { symbol: 'ID1YT=RR', code: 0, last: '7.292%', previous_day_closing: '7.298%', last_time: '2026-12-06T20:40:48.000-0500', exchange: 'Exchange' },
+        { symbol: 'ID3YT=RR', code: 0, last: '7.199%', previous_day_closing: '7.20%', last_time: '2026-12-06T20:41:33.000-0500', exchange: 'Exchange' },
+        { symbol: 'ID5YT=RR', code: 0, last: '7.848%', previous_day_closing: '7.73%', last_time: '2026-12-06T22:48:14.000-0500', exchange: 'Exchange' },
+        { symbol: 'ID10YT=RR', code: 0, last: '7.917%', previous_day_closing: '7.917%', last_time: '2026-12-06T20:40:23.000-0500', exchange: 'Exchange' },
+      ],
+    },
+  };
+  const us = load().api.parseCnbcCountryQuotes(payload, 'US', now);
+  const id = load().api.parseCnbcCountryQuotes(payload, 'ID', now);
+  assert.equal(us.source, 'CNBC_REALTIME');
+  assert.equal(us.observation_date, '2026-12-07');
+  assert.equal(id.observation_date, '2026-12-07');
+  assert.deepEqual(JSON.parse(JSON.stringify(us.yields)), { '1Y': 4.684, '3Y': 4.824, '5Y': 4.857, '10Y': 5.024 });
+  assert.deepEqual(JSON.parse(JSON.stringify(id.yields)), { '1Y': 7.292, '3Y': 7.199, '5Y': 7.848, '10Y': 7.917 });
+  assert.deepEqual(JSON.parse(JSON.stringify(id.raw.previous_yields)), { '1Y': 7.298, '3Y': 7.2, '5Y': 7.73, '10Y': 7.917 });
+  assert.equal(id.raw.observed_at, '2026-12-07T03:48:14.000Z');
+});
+
+test('TradingView realtime parser extracts yields and derives previous close', () => {
+  const now = new Date('2026-12-07T08:05:00Z');
+  const payload = {
+    data: [
+      { s: 'TVC:ID01Y', d: ['ID01Y', 7.292, -0.006, 'streaming', 1796594400] },
+      { s: 'TVC:ID03Y', d: ['ID03Y', 7.199, -0.001, 'streaming', 1796594400] },
+      { s: 'TVC:ID05Y', d: ['ID05Y', 7.848, 0.118, 'streaming', 1796594400] },
+      { s: 'TVC:ID10Y', d: ['ID10Y', 7.917, 0, 'streaming', 1796594400] },
+    ],
+  };
+  const id = load().api.parseTradingViewCountryQuotes(payload, 'ID', now);
+  assert.equal(id.source, 'TRADINGVIEW_REALTIME');
+  assert.equal(id.observation_date, '2026-12-07');
+  assert.deepEqual(JSON.parse(JSON.stringify(id.raw.previous_yields)), { '1Y': 7.298, '3Y': 7.2, '5Y': 7.73, '10Y': 7.917 });
+});
+
+test('fallback waterfall uses CNBC -> TradingView -> official daily curves per country', async () => {
+  const now = new Date('2026-11-06T04:00:00Z');
+  const ctx = load();
+  vm.runInContext(`
+    fetchCnbcBatch = async () => ({
+      FormattedQuoteResult: {
+        FormattedQuote: [
+          { symbol: 'US1Y', code: 0, last: '4.28%', previous_day_closing: '4.25%', last_time: '2026-11-05T15:00:00.000-0500', exchange: 'Tradeweb' },
+          { symbol: 'US3Y', code: 0, last: '4.53%', previous_day_closing: '4.50%', last_time: '2026-11-05T15:00:00.000-0500', exchange: 'Tradeweb' },
+          { symbol: 'US5Y', code: 0, last: '4.59%', previous_day_closing: '4.55%', last_time: '2026-11-05T15:00:00.000-0500', exchange: 'Tradeweb' },
+          { symbol: 'US10Y', code: 0, last: '4.84%', previous_day_closing: '4.80%', last_time: '2026-11-05T15:00:00.000-0500', exchange: 'Tradeweb' },
+          { symbol: 'ID10YT=RR', code: 1 },
+        ],
+      },
+    });
+    fetchTradingViewBatch = async () => { throw new Error('TV temporarily down'); };
+    fetchOfficialBondYields = async code => {
+      if (code === 'ID') return parsePheiCurve(${JSON.stringify(phei)}, new Date('2026-11-06T04:00:00Z'));
+      throw new Error('unexpected US official call');
+    };
+  `, ctx);
+  const { resolved, fatalErrors } = await ctx.api.fetchBondCurvesWithFallback(['US', 'ID'], now);
+  assert.deepEqual(Array.from(fatalErrors), []);
+  assert.equal(resolved.get('US').source, 'CNBC_REALTIME');
+  assert.equal(resolved.get('ID').source, 'PHEI_IGSYC');
 });
 
 test('bond-only failure is exposed in overall status, log metadata and HTTP response', async () => {

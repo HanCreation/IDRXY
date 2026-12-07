@@ -118,12 +118,32 @@ function readPreviousYield(row: BondMarketRow | undefined, maturity: string) {
 }
 
 function formatBondSource(source: string) {
-  if (source === 'PHEI_IGSYC') return 'PHEI · daily government yield curve';
-  if (source === 'US_TREASURY_PAR_YIELD') return 'US Treasury · daily par yield curve';
+  if (source === 'CNBC_REALTIME') return 'CNBC · live market yield';
+  if (source === 'TRADINGVIEW_REALTIME') return 'TradingView · live market yield';
+  if (source === 'PHEI_IGSYC') return 'PHEI · daily government yield curve (fallback)';
+  if (source === 'US_TREASURY_PAR_YIELD') return 'US Treasury · daily par yield curve (fallback)';
   return source.replace(/^TRADING_ECONOMICS_SCRAPE.*/i, 'Trading Economics');
 }
 
+function formatBondSourceMark(source: string) {
+  if (source === 'CNBC_REALTIME') return 'LIVE · CNBC';
+  if (source === 'TRADINGVIEW_REALTIME') return 'LIVE · TV';
+  if (source === 'PHEI_IGSYC') return 'PHEI';
+  if (source === 'US_TREASURY_PAR_YIELD') return 'UST';
+  return 'TE';
+}
+
 function bondSourceUrl(row: BondMarketRow) {
+  if (row.source === 'CNBC_REALTIME') {
+    return row.countryCode === 'US'
+      ? 'https://www.cnbc.com/quotes/US10Y'
+      : 'https://www.cnbc.com/quotes/ID10Y-ID';
+  }
+  if (row.source === 'TRADINGVIEW_REALTIME') {
+    return row.countryCode === 'US'
+      ? 'https://www.tradingview.com/symbols/TVC-US10Y/'
+      : 'https://www.tradingview.com/symbols/TVC-ID10Y/';
+  }
   if (row.source === 'PHEI_IGSYC') return 'https://www.phei.co.id/en-us/Data/Fair-Prices-and-Yield';
   if (row.source === 'US_TREASURY_PAR_YIELD') return 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve';
   const countryCode = row.countryCode;
@@ -501,15 +521,28 @@ export default function Dashboard({ data }: { data: DashboardData }) {
     const usRow = rows.find((row) => row.countryCode === 'US');
     const idRow = rows.find((row) => row.countryCode === 'ID');
     const orderedRows = [usRow, idRow].filter((row): row is BondMarketRow => Boolean(row));
-    const sameObservationDate = usRow?.observationDate === idRow?.observationDate;
-    const sameComparisonDate = usRow?.previousObservationDate === idRow?.previousObservationDate;
+    const sameObservationDate = Boolean(usRow && idRow && usRow.observationDate === idRow.observationDate);
+    const realtimeWithinWindow = Boolean(
+      usRow?.isRealtime &&
+      idRow?.isRealtime &&
+      usRow.observedAt &&
+      idRow.observedAt &&
+      Math.abs(new Date(usRow.observedAt).getTime() - new Date(idRow.observedAt).getTime()) <= 24 * 60 * 60 * 1000,
+    );
+    const canComputeSpread = sameObservationDate || realtimeWithinWindow;
+    const bothPreviousClose = usRow?.comparisonBasis === 'previous_close' && idRow?.comparisonBasis === 'previous_close';
+    const sameComparisonDate = Boolean(
+      usRow?.previousObservationDate &&
+      usRow.previousObservationDate === idRow?.previousObservationDate,
+    );
+    const canCompareSpread = bothPreviousClose || sameComparisonDate;
     const spreads = BOND_MATURITIES.map((maturity) => {
       const usYield = readYield(usRow, maturity);
       const idYield = readYield(idRow, maturity);
       const previousUsYield = readPreviousYield(usRow, maturity);
       const previousIdYield = readPreviousYield(idRow, maturity);
-      const value = sameObservationDate && usYield !== null && idYield !== null ? idYield - usYield : null;
-      const previousValue = sameComparisonDate && previousUsYield !== null && previousIdYield !== null
+      const value = canComputeSpread && usYield !== null && idYield !== null ? idYield - usYield : null;
+      const previousValue = canCompareSpread && previousUsYield !== null && previousIdYield !== null
         ? previousIdYield - previousUsYield
         : null;
 
@@ -529,6 +562,7 @@ export default function Dashboard({ data }: { data: DashboardData }) {
               {orderedRows.map((row) => {
                 const tenYear = readYield(row, '10Y');
                 const previousTenYear = readPreviousYield(row, '10Y');
+                const staleFetchThresholdMs = row.isRealtime ? 20 * 60 * 1000 : 2.5 * 60 * 60 * 1000;
 
                 return (
                   <article className="bond-card" key={row.countryCode}>
@@ -537,7 +571,7 @@ export default function Dashboard({ data }: { data: DashboardData }) {
                         <div className="bond-country">{row.countryName}</div>
                         <div className="bond-code">{row.countryCode} sovereign yields</div>
                       </div>
-                      <div className="bond-source-mark">{row.source === 'PHEI_IGSYC' ? 'PHEI' : row.source === 'US_TREASURY_PAR_YIELD' ? 'UST' : 'TE'}</div>
+                      <div className="bond-source-mark">{formatBondSourceMark(row.source)}</div>
                     </div>
                     <div className="bond-main">
                       <span>10Y</span>
@@ -548,15 +582,21 @@ export default function Dashboard({ data }: { data: DashboardData }) {
                       {BOND_MATURITIES.map((maturity) => renderBondMaturity(row, maturity))}
                     </div>
                     <div className="bond-meta">
-                      <div>Observation: <span>{formatDate(row.observationDate)}</span></div>
+                      {row.observedAt ? (
+                        <div>Quote time: <span>{formatDateTime(row.observedAt)}</span></div>
+                      ) : (
+                        <div>Observation: <span>{formatDate(row.observationDate)}</span></div>
+                      )}
                       <div>Fetched: <span>{formatDateTime(row.fetchedAt)}</span></div>
-                      {Date.now() - new Date(row.fetchedAt).getTime() > 2.5 * 60 * 60 * 1000 && (
+                      {Date.now() - new Date(row.fetchedAt).getTime() > staleFetchThresholdMs && (
                         <div role="status">Collection delayed · showing last saved observation</div>
                       )}
                       {Date.now() - new Date(`${row.observationDate}T00:00:00Z`).getTime() > 4 * 24 * 60 * 60 * 1000 && (
                         <div role="status">Market observation is more than four days old</div>
                       )}
-                      {row.previousObservationDate ? (
+                      {row.comparisonBasis === 'previous_close' ? (
+                        <div>Change vs: <span>Previous close</span></div>
+                      ) : row.previousObservationDate ? (
                         <div>Change vs: <span>{formatDate(row.previousObservationDate)}</span></div>
                       ) : (
                         <div>Change unavailable · no earlier observation from this provider</div>
@@ -573,7 +613,7 @@ export default function Dashboard({ data }: { data: DashboardData }) {
               })}
             </div>
 
-            {usRow && idRow && !sameObservationDate && (
+            {usRow && idRow && !canComputeSpread && (
               <div className="bond-meta" role="status">Yield spread unavailable · country observation dates differ.</div>
             )}
 
