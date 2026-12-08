@@ -133,16 +133,29 @@ function formatBondSourceMark(source: string) {
   return 'TE';
 }
 
-function bondSourceUrl(row: BondMarketRow) {
+const CNBC_SOURCE_SYMBOLS: Record<'US' | 'ID', Record<string, string>> = {
+  US: { '1Y': 'US1Y', '3Y': 'US3Y', '5Y': 'US5Y', '10Y': 'US10Y' },
+  ID: { '1Y': 'ID1YT=RR', '3Y': 'ID3YT=RR', '5Y': 'ID5YT=RR', '10Y': 'ID10YT=RR' },
+};
+
+const TRADINGVIEW_SOURCE_SYMBOLS: Record<'US' | 'ID', Record<string, string>> = {
+  US: { '1Y': 'TVC-US01Y', '3Y': 'TVC-US03Y', '5Y': 'TVC-US05Y', '10Y': 'TVC-US10Y' },
+  ID: { '1Y': 'TVC-ID01Y', '3Y': 'TVC-ID03Y', '5Y': 'TVC-ID05Y', '10Y': 'TVC-ID10Y' },
+};
+
+function hasPerTenorSourceLinks(source: string) {
+  return source === 'CNBC_REALTIME' || source === 'TRADINGVIEW_REALTIME';
+}
+
+function bondSourceUrl(row: BondMarketRow, maturity = '10Y') {
+  const country = row.countryCode === 'US' ? 'US' : 'ID';
   if (row.source === 'CNBC_REALTIME') {
-    return row.countryCode === 'US'
-      ? 'https://www.cnbc.com/quotes/US10Y'
-      : 'https://www.cnbc.com/quotes/ID10Y-ID';
+    const symbol = CNBC_SOURCE_SYMBOLS[country][maturity] ?? CNBC_SOURCE_SYMBOLS[country]['10Y'];
+    return `https://www.cnbc.com/quotes/${symbol}`;
   }
   if (row.source === 'TRADINGVIEW_REALTIME') {
-    return row.countryCode === 'US'
-      ? 'https://www.tradingview.com/symbols/TVC-US10Y/'
-      : 'https://www.tradingview.com/symbols/TVC-ID10Y/';
+    const symbol = TRADINGVIEW_SOURCE_SYMBOLS[country][maturity] ?? TRADINGVIEW_SOURCE_SYMBOLS[country]['10Y'];
+    return `https://www.tradingview.com/symbols/${symbol}/`;
   }
   if (row.source === 'PHEI_IGSYC') return 'https://www.phei.co.id/en-us/Data/Fair-Prices-and-Yield';
   if (row.source === 'US_TREASURY_PAR_YIELD') return 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve';
@@ -601,12 +614,32 @@ export default function Dashboard({ data }: { data: DashboardData }) {
                       ) : (
                         <div>Change unavailable · no earlier observation from this provider</div>
                       )}
-                      <div>
-                        Source:{' '}
-                        <a href={bondSourceUrl(row)} target="_blank" rel="noopener noreferrer">
-                          {formatBondSource(row.source)}
-                        </a>
-                      </div>
+                      {hasPerTenorSourceLinks(row.source) ? (
+                        <div className="bond-source-row">
+                          Source: <span>{formatBondSource(row.source)}</span>
+                          <div className="bond-source-pills">
+                            {BOND_MATURITIES.map((maturity) => (
+                              <a
+                                key={`${row.countryCode}-${maturity}-source`}
+                                className="bond-source-pill"
+                                href={bondSourceUrl(row, maturity)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={`Open ${row.countryCode} ${maturity} yield on ${formatBondSource(row.source)}`}
+                              >
+                                {maturity} ↗
+                              </a>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div>
+                          Source:{' '}
+                          <a href={bondSourceUrl(row)} target="_blank" rel="noopener noreferrer">
+                            {formatBondSource(row.source)}
+                          </a>
+                        </div>
+                      )}
                     </div>
                   </article>
                 );
