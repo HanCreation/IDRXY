@@ -168,6 +168,254 @@ function bondSourceUrl(row: BondMarketRow, maturity = '10Y') {
 
 const BOND_MATURITIES = ['1Y', '3Y', '5Y', '10Y'];
 
+const BOND_CURVE_TENORS = [
+  { maturity: '1Y', years: 1 },
+  { maturity: '3Y', years: 3 },
+  { maturity: '5Y', years: 5 },
+  { maturity: '10Y', years: 10 },
+] as const;
+
+type YieldCurveRegime = 'normal' | 'flat' | 'inverted';
+
+type YieldCurvePoint = {
+  maturity: string;
+  years: number;
+  value: number;
+  previous: number | null;
+};
+
+type YieldCurveAnalysis = {
+  points: YieldCurvePoint[];
+  slope10_1: number | null;
+  slope10_3: number | null;
+  regime: YieldCurveRegime;
+  regimeLabel: string;
+  regimeDetail: string;
+  hasShortEndDip: boolean;
+};
+
+function analyzeYieldCurve(row: BondMarketRow): YieldCurveAnalysis {
+  const points: YieldCurvePoint[] = [];
+  for (const tenor of BOND_CURVE_TENORS) {
+    const value = readYield(row, tenor.maturity);
+    if (value !== null) {
+      points.push({
+        maturity: tenor.maturity,
+        years: tenor.years,
+        value,
+        previous: readPreviousYield(row, tenor.maturity),
+      });
+    }
+  }
+
+  const y1 = readYield(row, '1Y');
+  const y3 = readYield(row, '3Y');
+  const y10 = readYield(row, '10Y');
+  const slope10_1 = y10 !== null && y1 !== null ? y10 - y1 : null;
+  const slope10_3 = y10 !== null && y3 !== null ? y10 - y3 : null;
+  const hasShortEndDip = points.some((point, index) => index > 0 && point.value < points[index - 1].value - 0.005);
+
+  let regime: YieldCurveRegime = 'normal';
+  let regimeLabel = 'NORMAL';
+  let regimeDetail = 'Normal (upward)';
+
+  if (slope10_1 !== null) {
+    if (slope10_1 < -0.05) {
+      regime = 'inverted';
+      regimeLabel = 'INVERTED';
+      regimeDetail = 'Inverted (10Y < 1Y)';
+    } else if (Math.abs(slope10_1) <= 0.05) {
+      regime = 'flat';
+      regimeLabel = 'FLAT';
+      regimeDetail = 'Flat curve';
+    } else if (hasShortEndDip) {
+      regime = 'normal';
+      regimeLabel = 'NORMAL';
+      regimeDetail = 'Normal · short-end dip';
+    }
+  }
+
+  return {
+    points,
+    slope10_1,
+    slope10_3,
+    regime,
+    regimeLabel,
+    regimeDetail,
+    hasShortEndDip,
+  };
+}
+
+function buildSmoothCurvePath(coords: Array<{ x: number; y: number }>) {
+  return coords.reduce((path, point, index) => {
+    if (index === 0) return `M${point.x.toFixed(2)},${point.y.toFixed(2)}`;
+    const previous = coords[index - 1];
+    const midX = (previous.x + point.x) / 2;
+    return `${path} C${midX.toFixed(2)},${previous.y.toFixed(2)} ${midX.toFixed(2)},${point.y.toFixed(2)} ${point.x.toFixed(2)},${point.y.toFixed(2)}`;
+  }, '');
+}
+
+function BondYieldCurveChart({
+  row,
+  compact = false,
+}: {
+  row: BondMarketRow;
+  compact?: boolean;
+}) {
+  const analysis = analyzeYieldCurve(row);
+  if (analysis.points.length < 2) return null;
+
+  const width = compact ? 210 : 660;
+  const height = compact ? 64 : 236;
+  const padLeft = compact ? 14 : 52;
+  const padRight = compact ? 14 : 28;
+  const padTop = compact ? 10 : 28;
+  const padBottom = compact ? 18 : 34;
+  const plotWidth = width - padLeft - padRight;
+  const plotHeight = height - padTop - padBottom;
+
+  const currentValues = analysis.points.map((point) => point.value);
+  const previousPoints = analysis.points.filter((point) => point.previous !== null);
+  const allValues = [
+    ...currentValues,
+    ...(previousPoints.length >= 2 ? previousPoints.map((point) => point.previous as number) : []),
+  ];
+  const rawMin = Math.min(...allValues);
+  const rawMax = Math.max(...allValues);
+  const minSpan = compact ? 0.25 : 0.3;
+  const actualSpan = rawMax - rawMin;
+  const mid = (rawMin + rawMax) / 2;
+  const span = Math.max(actualSpan, minSpan);
+  const padding = span * 0.16;
+  const min = mid - span / 2 - padding;
+  const max = mid + span / 2 + padding;
+  const range = max - min || 1;
+
+  const minYears = analysis.points[0].years;
+  const maxYears = analysis.points[analysis.points.length - 1].years;
+  const yearSpan = maxYears - minYears || 1;
+
+  const toX = (years: number) => padLeft + ((years - minYears) / yearSpan) * plotWidth;
+  const toY = (value: number) => height - padBottom - ((value - min) / range) * plotHeight;
+
+  const coords = analysis.points.map((point) => ({
+    ...point,
+    x: toX(point.years),
+    y: toY(point.value),
+  }));
+  const prevCoords = previousPoints.length >= 2
+    ? previousPoints.map((point) => ({
+      ...point,
+      x: toX(point.years),
+      y: toY(point.previous as number),
+    }))
+    : [];
+
+  const linePath = buildSmoothCurvePath(coords);
+  const baselineY = height - padBottom;
+  const fillPath = `${linePath} L${coords[coords.length - 1].x.toFixed(2)},${baselineY.toFixed(2)} L${coords[0].x.toFixed(2)},${baselineY.toFixed(2)} Z`;
+  const prevLinePath = prevCoords.length >= 2 ? buildSmoothCurvePath(prevCoords) : '';
+  const gradientId = `bond-curve-fill-${row.countryCode}-${compact ? 'mini' : 'full'}-${analysis.regime}`;
+  const isInverted = analysis.regime === 'inverted';
+
+  const gridTicks = compact
+    ? []
+    : Array.from({ length: 4 }, (_, index) => {
+      const ratio = index / 3;
+      const value = max - ratio * (max - min);
+      const y = padTop + ratio * plotHeight;
+      return { value, y };
+    });
+
+  return (
+    <svg
+      className={`bond-curve-svg bond-curve-${analysis.regime}${compact ? ' bond-curve-svg-compact' : ' bond-curve-svg-full'}`}
+      viewBox={`0 0 ${width} ${height}`}
+      role="img"
+      aria-label={`${row.countryName} yield curve (${analysis.regimeDetail})`}
+    >
+      <defs>
+        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={isInverted ? '#ef4444' : '#d2a550'} stopOpacity={compact ? '0.26' : '0.22'} />
+          <stop offset="100%" stopColor={isInverted ? '#ef4444' : '#d2a550'} stopOpacity="0" />
+        </linearGradient>
+      </defs>
+
+      {gridTicks.map((tick, index) => (
+        <g key={`grid-${index}`}>
+          <line
+            className="bond-curve-gridline"
+            x1={padLeft}
+            x2={width - padRight}
+            y1={tick.y}
+            y2={tick.y}
+          />
+          <text className="bond-curve-y-label" x={padLeft - 8} y={tick.y + 3.5} textAnchor="end">
+            {tick.value.toFixed(2)}%
+          </text>
+        </g>
+      ))}
+
+      {!compact && coords.map((point) => (
+        <line
+          key={`guide-${point.maturity}`}
+          className="bond-curve-guide"
+          x1={point.x}
+          x2={point.x}
+          y1={padTop}
+          y2={baselineY}
+        />
+      ))}
+
+      <line
+        className="bond-curve-axis"
+        x1={padLeft}
+        x2={width - padRight}
+        y1={baselineY}
+        y2={baselineY}
+      />
+
+      <path d={fillPath} fill={`url(#${gradientId})`} />
+
+      {prevLinePath && (
+        <path className="bond-curve-prev-line" d={prevLinePath} />
+      )}
+
+      <path className="bond-curve-line" d={linePath} />
+
+      {coords.map((point) => {
+        const delta = point.previous !== null ? point.value - point.previous : null;
+        return (
+          <g className="bond-curve-node" key={point.maturity}>
+            <title>
+              {`${row.countryCode} ${point.maturity}: ${point.value.toFixed(2)}%${delta !== null ? ` (${delta >= 0 ? '+' : ''}${delta.toFixed(2)} pp)` : ''}`}
+            </title>
+            {!compact && (
+              <text
+                className="bond-curve-value-label"
+                x={point.x}
+                y={Math.max(point.y - 11, 14)}
+                textAnchor="middle"
+              >
+                {point.value.toFixed(2)}%
+              </text>
+            )}
+            <circle className="bond-curve-dot" cx={point.x} cy={point.y} r={compact ? 2.6 : 4.2} />
+            <text
+              className="bond-curve-x-label"
+              x={point.x}
+              y={height - (compact ? 3 : 10)}
+              textAnchor="middle"
+            >
+              {point.maturity}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
 type ChartMetric = {
   label: string;
   value: (point: IdxChartPoint) => number | null;
@@ -320,6 +568,7 @@ function IdxLineChart({
 export default function Dashboard({ data }: { data: DashboardData }) {
   const [clock, setClock] = useState('--:--:-- UTC / --:--:-- WIB');
   const [selectedPairCode, setSelectedPairCode] = useState<string | null>(null);
+  const [selectedBondCountry, setSelectedBondCountry] = useState<string | null>(null);
 
   const rates = data.current?.rates || null;
   const previousSnapshot = data.previous ?? data.yesterday ?? null;
@@ -366,15 +615,19 @@ export default function Dashboard({ data }: { data: DashboardData }) {
   const weakest = basketChanges.filter((item) => item.ratePct > 0).sort((a, b) => b.ratePct - a.ratePct)[0];
   const signedPct = (value: number, decimals = 2) => `${value >= 0 ? '+' : ''}${value.toFixed(decimals)}%`;
   const selectedPair = ALL_PAIRS.find((pair) => pair.code === selectedPairCode) ?? null;
+  const selectedBondRow = (data.bondMarket ?? []).find((row) => row.countryCode === selectedBondCountry) ?? null;
 
   useEffect(() => {
-    if (!selectedPairCode) return;
+    if (!selectedPairCode && !selectedBondCountry) return;
 
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setSelectedPairCode(null);
+      if (event.key === 'Escape') {
+        setSelectedPairCode(null);
+        setSelectedBondCountry(null);
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -382,7 +635,7 @@ export default function Dashboard({ data }: { data: DashboardData }) {
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [selectedPairCode]);
+  }, [selectedPairCode, selectedBondCountry]);
 
   const renderPairCard = (pair: Pair) => {
     if (!rates) return null;
@@ -576,20 +829,44 @@ export default function Dashboard({ data }: { data: DashboardData }) {
                 const tenYear = readYield(row, '10Y');
                 const previousTenYear = readPreviousYield(row, '10Y');
                 const staleFetchThresholdMs = row.isRealtime ? 20 * 60 * 1000 : 2.5 * 60 * 60 * 1000;
+                const curve = analyzeYieldCurve(row);
 
                 return (
                   <article className="bond-card" key={row.countryCode}>
-                    <div className="bond-header">
-                      <div>
+                    <div className="bond-top">
+                      <div className="bond-top-left">
                         <div className="bond-country">{row.countryName}</div>
                         <div className="bond-code">{row.countryCode} sovereign yields</div>
+                        <div className="bond-main">
+                          <span>10Y</span>
+                          <strong>{formatPercent(tenYear)}</strong>
+                          {renderBondChange(tenYear, previousTenYear)}
+                        </div>
                       </div>
-                      <div className="bond-source-mark">{formatBondSourceMark(row.source)}</div>
-                    </div>
-                    <div className="bond-main">
-                      <span>10Y</span>
-                      <strong>{formatPercent(tenYear)}</strong>
-                      {renderBondChange(tenYear, previousTenYear)}
+                      <div className="bond-top-right">
+                        <div className="bond-source-mark">{formatBondSourceMark(row.source)}</div>
+                        {curve.points.length >= 2 && (
+                          <button
+                            type="button"
+                            className={`bond-curve-trigger bond-curve-trigger-${curve.regime}`}
+                            onClick={() => setSelectedBondCountry(row.countryCode)}
+                            aria-label={`Inspect ${row.countryName} yield curve (${curve.regimeDetail})`}
+                            title={`${row.countryName} yield curve — click to expand`}
+                          >
+                            <div className="bond-curve-trigger-head">
+                              <span className={`bond-curve-badge bond-curve-badge-${curve.regime}`}>
+                                {curve.regimeLabel}
+                              </span>
+                              <span className="bond-curve-slope">
+                                {curve.slope10_1 !== null
+                                  ? `10Y-1Y ${curve.slope10_1 >= 0 ? '+' : ''}${curve.slope10_1.toFixed(2)}`
+                                  : 'CURVE'}
+                              </span>
+                            </div>
+                            <BondYieldCurveChart row={row} compact />
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div className="bond-maturities">
                       {BOND_MATURITIES.map((maturity) => renderBondMaturity(row, maturity))}
@@ -687,9 +964,90 @@ export default function Dashboard({ data }: { data: DashboardData }) {
     </div>
   );
 
+  const renderBondCurveModal = () => {
+    if (!selectedBondRow) return null;
+    const curve = analyzeYieldCurve(selectedBondRow);
+    const hasPreviousCurve = curve.points.filter((point) => point.previous !== null).length >= 2;
+
+    return (
+      <div className="pair-modal-backdrop" role="presentation" onClick={() => setSelectedBondCountry(null)}>
+        <section
+          className="pair-modal bond-curve-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bond-curve-modal-title"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="pair-modal-close"
+            aria-label="Close yield curve details"
+            onClick={() => setSelectedBondCountry(null)}
+          >
+            ×
+          </button>
+          <div className="pair-modal-header">
+            <div>
+              <div className="pair-modal-kicker">
+                SOVEREIGN YIELD CURVE · {formatBondSourceMark(selectedBondRow.source)}
+              </div>
+              <h2 id="bond-curve-modal-title">{selectedBondRow.countryCode} CURVE</h2>
+              <div className="pair-modal-name">{selectedBondRow.countryName} · 1Y to 10Y term structure</div>
+            </div>
+            <span className={`bond-curve-badge bond-curve-badge-lg bond-curve-badge-${curve.regime}`}>
+              {curve.regimeLabel}
+            </span>
+          </div>
+
+          <div className="pair-modal-stats">
+            <div>
+              <span>10Y – 1Y Slope</span>
+              <strong className={curve.slope10_1 === null ? 'change-neutral' : curve.slope10_1 < -0.05 ? 'idr-weaker' : 'idr-stronger'}>
+                {curve.slope10_1 !== null ? `${curve.slope10_1 >= 0 ? '+' : ''}${formatSpread(curve.slope10_1)}` : '—'}
+              </strong>
+            </div>
+            <div>
+              <span>10Y – 3Y Slope</span>
+              <strong className={curve.slope10_3 === null ? 'change-neutral' : curve.slope10_3 < -0.05 ? 'idr-weaker' : 'idr-stronger'}>
+                {curve.slope10_3 !== null ? `${curve.slope10_3 >= 0 ? '+' : ''}${formatSpread(curve.slope10_3)}` : '—'}
+              </strong>
+            </div>
+            <div>
+              <span>Curve Shape</span>
+              <strong className={curve.regime === 'inverted' ? 'idr-weaker' : ''}>{curve.regimeDetail}</strong>
+            </div>
+          </div>
+
+          <div className="bond-curve-modal-chart">
+            <BondYieldCurveChart row={selectedBondRow} />
+            <div className="bond-curve-legend">
+              <span><i className={`bond-curve-swatch bond-curve-swatch-${curve.regime}`} /> Current curve</span>
+              {hasPreviousCurve && (
+                <span><i className="bond-curve-swatch bond-curve-swatch-prev" /> Previous close</span>
+              )}
+            </div>
+          </div>
+
+          <div className="pair-modal-meta">
+            <div>
+              {selectedBondRow.observedAt ? 'QUOTE TIME ' : 'OBSERVATION '}
+              <span>
+                {selectedBondRow.observedAt
+                  ? formatDateTime(selectedBondRow.observedAt)
+                  : formatDate(selectedBondRow.observationDate)}
+              </span>
+            </div>
+            <div>{formatBondSource(selectedBondRow.source).toUpperCase()}</div>
+          </div>
+        </section>
+      </div>
+    );
+  };
+
   return (
     <>
       {renderPairModal()}
+      {renderBondCurveModal()}
       {['tl', 'tr', 'bl', 'br'].map((corner) => (
         <svg key={corner} className={`batik-corner batik-${corner}`} viewBox="0 0 120 120" fill="none">
           <path d="M0 0 L60 0 L0 60 Z" fill="#d2a550" />
